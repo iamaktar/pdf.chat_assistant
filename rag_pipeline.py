@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
@@ -12,6 +13,12 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
 import config
+
+GEMINI_FALLBACK_MODELS = [
+    config.GEMINI_MODEL,
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
+]
 
 
 @dataclass
@@ -32,7 +39,6 @@ def _embed_texts(texts: list[str]) -> list[list[float]]:
 
         client = genai.Client(api_key=config.GOOGLE_API_KEY)
         embeddings: list[list[float]] = []
-        # Batch in groups of 50 to stay within API limits
         for i in range(0, len(texts), 50):
             batch = texts[i : i + 50]
             response = client.models.embed_content(
@@ -70,18 +76,23 @@ class LocalVectorStore:
         self.documents.extend(docs)
         self.embeddings.extend(new_embeddings)
 
-    def similarity_search(self, query: str, k: int = 4) -> list[Document]:
+    def similarity_search(self, query: str, k: int = 6) -> list[Document]:
         """Return the top-k most similar documents using cosine similarity."""
         if not self.documents or not self.embeddings:
             return []
 
+        # If the knowledge base is small, return all chunks so summaries/overviews work cleanly
+        if len(self.documents) <= k:
+            return list(self.documents)
+
         query_vec = np.array(_embed_texts([query])[0], dtype=np.float32)
         matrix = np.array(self.embeddings, dtype=np.float32)
 
-        # Normalize vectors for cosine similarity
         query_norm = np.linalg.norm(query_vec)
         matrix_norms = np.linalg.norm(matrix, axis=1)
-        denom = np.where(matrix_norms * query_norm == 0, 1e-10, matrix_norms * query_norm)
+        denom = np.where(
+            matrix_norms * query_norm == 0, 1e-10, matrix_norms * query_norm
+        )
         scores = np.dot(matrix, query_vec) / denom
 
         top_indices = np.argsort(scores)[::-1][:k]
@@ -126,7 +137,9 @@ def extract_documents_from_pdfs(
             if reader.is_encrypted:
                 try:
                     if reader.decrypt("") == 0:
-                        warnings.append(f"Skipped '{filename}': PDF is password-protected.")
+                        warnings.append(
+                            f"Skipped '{filename}': PDF is password-protected."
+                        )
                         continue
                 except Exception:
                     warnings.append(f"Skipped '{filename}': Unable to decrypt PDF.")
@@ -150,7 +163,9 @@ def extract_documents_from_pdfs(
                 )
 
         except PdfReadError:
-            warnings.append(f"Skipped '{filename}': File is corrupted or not a valid PDF.")
+            warnings.append(
+                f"Skipped '{filename}': File is corrupted or not a valid PDF."
+            )
         except Exception as exc:
             warnings.append(f"Skipped '{filename}': Unexpected error ({exc}).")
 
@@ -170,7 +185,6 @@ def split_documents(documents: list[Document]) -> list[Document]:
 
         while start < text_len:
             end = min(start + chunk_size, text_len)
-            # Try to break cleanly on a paragraph or sentence boundary
             if end < text_len:
                 for sep in ("\n\n", "\n", ". ", " "):
                     split_pos = text.rfind(sep, start + overlap, end)
@@ -262,11 +276,16 @@ class RAGAssistant:
             from google import genai
 
             client = genai.Client(api_key=config.GOOGLE_API_KEY)
-            response = client.models.generate_content(
-                model=config.GEMINI_MODEL,
-                contents=prompt,
-            )
-            return (response.text or question).strip()
+            for model_name in dict.fromkeys(GEMINI_FALLBACK_MODELS):
+                try:
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                    )
+                    return (response.text or question).strip()
+                except Exception:
+                    continue
+            return question
 
         from openai import OpenAI
 
@@ -284,20 +303,21 @@ class RAGAssistant:
         """Retrieve relevant chunks and return a token stream alongside source documents."""
         standalone_query = self._reformulate_query(question, chat_history)
         retrieved_docs = self.vector_store.similarity_search(
-            standalone_query, k=config.TOP_K_RESULTS
+            standalone_query, k=max(config.TOP_K_RESULTS, 6)
         )
         context_text = _format_context(retrieved_docs)
         history_text = _format_history_text(chat_history)
 
         system_instruction = (
-            "You are a precise PDF research assistant. Answer the user's question "
-            "using ONLY the provided context below.\n\n"
-            "Strict Rules:\n"
-            "1. If the answer is not explicitly present in the context, respond with: "
+            "You are a helpful PDF research assistant. Answer the user's question "
+            "based on the provided PDF context below.\n\n"
+            "Rules:\n"
+            "1. You may summarize, classify (e.g., identifying if it is a resume, report, or invoice), "
+            "and synthesize information directly from the provided context.\n"
+            "2. Only if the question is completely unrelated to the provided PDF context, respond with: "
             "'I could not find the answer to that in the uploaded PDFs.'\n"
-            "2. Do not fabricate information or rely on outside knowledge.\n"
-            "3. Cite your sources inline using the exact format (Filename, Page X) "
-            "after every factual claim."
+            "3. Do not invent facts that are not supported by the context.\n"
+            "4. Cite your sources inline using the format (Filename, Page X) where relevant."
         )
 
         user_payload = (
@@ -310,24 +330,44 @@ class RAGAssistant:
             return self._stream_gemini(system_instruction, user_payload), retrieved_docs
         return self._stream_openai(system_instruction, user_payload), retrieved_docs
 
-    def _stream_gemini(self, system_instruction: str, user_payload: str) -> Iterator[str]:
+    def _stream_gemini(
+        self, system_instruction: str, user_payload: str
+    ) -> Iterator[str]:
         from google import genai
         from google.genai import types
 
         client = genai.Client(api_key=config.GOOGLE_API_KEY)
-        stream = client.models.generate_content_stream(
-            model=config.GEMINI_MODEL,
-            contents=user_payload,
-            config=types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                temperature=config.TEMPERATURE,
-            ),
-        )
-        for chunk in stream:
-            if chunk.text:
-                yield chunk.text
+        full_prompt = f"{system_instruction}\n\n{user_payload}"
 
-    def _stream_openai(self, system_instruction: str, user_payload: str) -> Iterator[str]:
+        last_error: Exception | None = None
+        for model_name in dict.fromkeys(GEMINI_FALLBACK_MODELS):
+            for attempt in range(2):
+                try:
+                    stream = client.models.generate_content_stream(
+                        model=model_name,
+                        contents=full_prompt,
+                        config=types.GenerateContentConfig(
+                            temperature=config.TEMPERATURE,
+                        ),
+                    )
+                    for chunk in stream:
+                        if chunk.text:
+                            yield chunk.text
+                    return
+                except Exception as exc:
+                    last_error = exc
+                    if "503" in str(exc) or "UNAVAILABLE" in str(exc):
+                        time.sleep(1.5 * (attempt + 1))
+                        continue
+                    break
+
+        raise RuntimeError(
+            f"All Gemini models are currently unavailable. Last error: {last_error}"
+        )
+
+    def _stream_openai(
+        self, system_instruction: str, user_payload: str
+    ) -> Iterator[str]:
         from openai import OpenAI
 
         client = OpenAI(api_key=config.OPENAI_API_KEY)
